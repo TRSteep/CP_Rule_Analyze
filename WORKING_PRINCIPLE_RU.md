@@ -1,4 +1,4 @@
-# Принцип работы Check Point portable v9.1.1
+# Принцип работы Check Point portable v9.1.2
 
 ## Два этапа
 
@@ -42,7 +42,9 @@ Complete: True означает, что сбор завершён без зар�
 
 Перед формированием отчёта проверяются контрольные суммы, метаданные страниц, UID правил и конфликты основных свойств объектов. По умолчанию неполный снимок отклоняется. Флаг --allow-incomplete разрешает диагностический отчёт с явной отметкой INCOMPLETE и не превращает снимок в полный.
 
-Одна строка Rules соответствует одному правилу внутри слоя. Сохраняются Number, UID, Rulename, Hits, SRC objects/Explain, DST objects/Explain, App objects/Explain, Time, Comments и контекст слоя/пакета/действия. Нумерация правил локальна для слоя, поэтому UID и Layer важны для однозначности.
+Одна строка Rules соответствует одному правилу внутри слоя. Сохраняются Number, UID, Rulename, Hits, SRC objects/Explain, DST objects/Explain, App objects/Explain, Time, Comments и контекст слоя/пакета/действия. Для корневых Ordered Layers в Number сохраняется локальный номер. Для Inline Layers используется номер родительского правила и локальный номер через точку: 12.3, при глубоком вложении — 12.3.2. Префикс — именно номер родительского правила, которое вызывает слой. Связи восстанавливаются из inline-layer в уже сохранённых правилах и метаданных снимка; повторный запрос к SMS не выполняется.
+
+Если общий слой вызывается несколькими правилами, все известные пути перечисляются в одной ячейке, по одному в строке. Правило не дублируется. Составные номера сохраняются текстом, поэтому 12.10 не превращается в 12.1. UID и Layer остаются идентификаторами для однозначности. Если слой экспортирован отдельно без внешнего родительского контекста, номер остаётся относительно этого экспортированного слоя. При известных, но неполных родительских связях сохраняется локальный номер с замечанием в Notes; неизвестные префиксы не придумываются. Циклические ссылки обрабатываются с явным предупреждением.
 
 Группы раскрываются рекурсивно, повторы убираются. Хосты показываются как IP, сети — в CIDR с маской, диапазоны — начальный и конечный IP. Отсутствующая маска отмечается как проблема. TCP/UDP/SCTP показываются с портами; сохраняются диапазоны и source-port. ICMP и протоколы без портов получают соответствующее описание. RPC и приложения/URL не заменяются выдуманным фиксированным портом.
 
@@ -82,6 +84,7 @@ COLLECT.cmd --config "D:\CP\sms2.json" использует другой фай�
 
 - [Management API: login, SID, переменные окружения и домены](https://sc1.checkpoint.com/documents/latest/APIs/data/v1.5/introduction.html).
 - [Management API Reference](https://sc1.checkpoint.com/documents/latest/APIs/).
+- [SmartConsole: Ordered Layers и Inline Layers](https://sc1.checkpoint.com/documents/R81.20/WebAdminGuides/EN/CP_R81.20_SecurityManagement_AdminGuide/Content/Topics-SECMG/Ordered-Layers-and-Inline-Layers.htm).
 - [Gaia: shells и учётные записи](https://sc1.checkpoint.com/documents/R82/WebAdminGuides/EN/CP_R82_Gaia_AdminGuide/Content/Topics-GAG/Users-Gaia-Clish.htm).
 - [Paramiko SSHClient](https://docs.paramiko.org/en/stable/api/client.html).
 

@@ -65,6 +65,165 @@ def snapshot(root, rules=None, objects=None):
     return root
 
 
+def layered_snapshot(root, layer_rules, metadata_parents=None, ordered_roots=None):
+    root.mkdir(parents=True, exist_ok=True)
+    manifest = {'format': 'checkpoint-portable-v8', 'complete': True, 'errors': [],
+                'files': [], 'layers': [], 'rule_count': sum(len(v) for v in layer_rules.values()),
+                'hits': {'from': '2026-01-01', 'to': '2026-11-27T12:00', 'target': 'cluster'}}
+    def store(name, data, item):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(path, 'wt', encoding='utf-8') as out:
+            json.dump(data, out)
+        manifest['files'].append({'path': name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), **item})
+    for layer, rules in layer_rules.items():
+        info = {'uid': layer, 'name': layer, 'packages': ['Office']}
+        if metadata_parents and layer in metadata_parents:
+            info['parents'] = metadata_parents[layer]
+        manifest['layers'].append(info)
+        store('rules/' + layer + '/000000000.json.gz', {'from': 1, 'to': len(rules), 'total': len(rules),
+                                  'rulebase': rules, 'objects-dictionary': fixture_objects()},
+              {'kind': 'rules', 'layer': layer, 'offset': 0, 'end': len(rules), 'total': len(rules)})
+    if ordered_roots is not None:
+        store('package.json.gz', {'access-layers': [{'uid': layer} for layer in ordered_roots]},
+              {'kind': 'metadata'})
+    (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    return root
+
+
+class InlineNumberTests(unittest.TestCase):
+    ROOT, CHILD, GRANDCHILD = uid(90), uid(91), uid(92)
+
+    def test_existing_snapshot_without_parent_metadata_uses_raw_rule_links(self):
+        parent, child = fixture_rule(12), fixture_rule(3)
+        parent['inline-layer'] = self.CHILD
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [parent], self.CHILD: [child]}))
+            report = b.Report(snap, 6)
+            self.assertEqual(report.row(self.ROOT, '', parent)[0][0], 12)
+            row = report.row(self.CHILD, '', child)[0]
+            self.assertEqual(row[0], '12.3')
+            self.assertEqual(row[1], child['uid'])
+            self.assertEqual(len(snap.rules), 2)
+
+    def test_nested_inline_numbers_are_full_paths(self):
+        parent, child, grandchild = fixture_rule(12), fixture_rule(3), fixture_rule(2)
+        parent['inline-layer'] = {'uid': self.CHILD, 'name': 'Inline'}
+        child['inline-layer'] = self.GRANDCHILD
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [parent], self.CHILD: [child], self.GRANDCHILD: [grandchild]}))
+            report = b.Report(snap, 6)
+            self.assertEqual(report.row(self.CHILD, '', child)[0][0], '12.3')
+            self.assertEqual(report.row(self.GRANDCHILD, '', grandchild)[0][0], '12.3.2')
+
+    def test_shared_layer_keeps_all_parent_paths_in_one_row(self):
+        first, second, child = fixture_rule(12), fixture_rule(20), fixture_rule(3)
+        first['inline-layer'] = second['inline-layer'] = self.CHILD
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [first, second], self.CHILD: [child]}))
+            row = b.Report(snap, 6).row(self.CHILD, '', child)[0]
+            self.assertEqual(row[0], '12.3\n20.3')
+            self.assertIn('multiple paths', row[-1])
+            self.assertEqual(len(snap.rules), 3)
+
+    def test_distinct_ordered_layers_keep_local_numbers(self):
+        first, second = fixture_rule(12), fixture_rule(3)
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [first], self.CHILD: [second]}))
+            report = b.Report(snap, 6)
+            self.assertEqual(report.row(self.ROOT, '', first)[0][0], 12)
+            self.assertEqual(report.row(self.CHILD, '', second)[0][0], 3)
+
+    def test_package_metadata_preserves_a_layer_used_as_ordered_and_inline(self):
+        parent, child = fixture_rule(12), fixture_rule(3)
+        parent['inline-layer'] = self.CHILD
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [parent], self.CHILD: [child]},
+                                               ordered_roots=[self.ROOT, self.CHILD]))
+            self.assertEqual(b.Report(snap, 6).row(self.CHILD, '', child)[0][0], '3\n12.3')
+
+    def test_nested_shared_prefixes_are_combined(self):
+        first, second, child, grandchild = fixture_rule(2), fixture_rule(12), fixture_rule(3), fixture_rule(10)
+        first['inline-layer'] = second['inline-layer'] = self.CHILD
+        child['inline-layer'] = self.GRANDCHILD
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [first, second], self.CHILD: [child], self.GRANDCHILD: [grandchild]}))
+            self.assertEqual(b.Report(snap, 6).row(self.GRANDCHILD, '', grandchild)[0][0], '2.3.10\n12.3.10')
+
+    def test_parent_metadata_and_raw_link_are_deduplicated(self):
+        parent, child = fixture_rule(12), fixture_rule(3)
+        parent['inline-layer'] = self.CHILD
+        edge = {'layer': self.ROOT, 'rule': parent['uid'], 'number': 12}
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [parent], self.CHILD: [child]},
+                                               metadata_parents={self.CHILD: [edge, edge]}))
+            self.assertEqual(b.Report(snap, 6).row(self.CHILD, '', child)[0][0], '12.3')
+
+    def test_missing_parent_number_is_not_invented(self):
+        child = fixture_rule(3)
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.CHILD: [child]}, metadata_parents={
+                self.CHILD: [{'layer': self.ROOT, 'rule': uid(999)}]}))
+            report = b.Report(snap, 6)
+            row = report.row(self.CHILD, '', child)[0]
+            self.assertEqual(row[0], 3)
+            self.assertTrue(any('full parent path unavailable' in note for note in report.diagnostics[-1]['notes']))
+
+    def test_saved_parent_number_is_a_marked_fallback(self):
+        child = fixture_rule(3)
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.CHILD: [child]}, metadata_parents={
+                self.CHILD: [{'layer': self.ROOT, 'rule': uid(999), 'number': 12}]}, ordered_roots=[self.ROOT]))
+            row = b.Report(snap, 6).row(self.CHILD, '', child)[0]
+            self.assertEqual(row[0], '12.3')
+            self.assertIn('parent rule unavailable', row[-1])
+
+    def test_manifest_number_does_not_invent_an_unknown_ancestor_root(self):
+        child = fixture_rule(3)
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.CHILD: [child]}, metadata_parents={
+                self.CHILD: [{'layer': self.ROOT, 'rule': uid(999), 'number': 12}]}))
+            report = b.Report(snap, 6)
+            self.assertEqual(report.row(self.CHILD, '', child)[0][0], 3)
+            self.assertTrue(any('full parent path unavailable' in note for note in report.diagnostics[-1]['notes']))
+
+    def test_cycles_do_not_hang_or_create_fake_full_numbers(self):
+        first, second = fixture_rule(12), fixture_rule(3)
+        first['inline-layer'] = self.CHILD
+        second['inline-layer'] = self.ROOT
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [first], self.CHILD: [second]}))
+            row = b.Report(snap, 6).row(self.CHILD, '', second)[0]
+            self.assertEqual(row[0], 3)
+            self.assertIn('cycle/depth', row[-1])
+
+    def test_section_headers_are_not_number_prefixes(self):
+        rule = fixture_rule(3)
+        with tempfile.TemporaryDirectory() as temp:
+            snap = b.Snapshot(layered_snapshot(Path(temp), {self.ROOT: [rule]}))
+            self.assertEqual(b.Report(snap, 6).row(self.ROOT, 'Section 99', rule)[0][0], 3)
+
+    def test_workbook_keeps_dotted_numbers_as_text_and_rule_count(self):
+        parent, child = fixture_rule(12), fixture_rule(10)
+        parent['inline-layer'] = self.CHILD
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snap = layered_snapshot(root / 'snapshot', {self.ROOT: [parent], self.CHILD: [child]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False, output=root / 'out',
+                                          preview_lines=6, rows_per_file=10000))
+            folder = next((root / 'out').iterdir())
+            with ZipFile(folder / 'rules_001.xlsx') as z:
+                sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+                ns = {'m': b.NS}
+                cell = sheet.find('.//m:c[@r="A3"]', ns)
+                self.assertEqual(cell.get('t'), 'inlineStr')
+                self.assertEqual(cell.find('m:is/m:t', ns).text, '12.10')
+                self.assertEqual(sheet.find('.//m:c[@r="B3"]/m:is/m:t', ns).text, child['uid'])
+                self.assertEqual(len(sheet.findall('m:sheetData/m:row', ns)), 3)
+            self.assertEqual(json.loads((folder / 'report.json').read_text())['rule_count'], 2)
+
+
 class ResolutionTests(unittest.TestCase):
     def setUp(self):
         self.cat = b.Catalog()

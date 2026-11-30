@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact Check Point XLSX report. Python 3.9+, no pip or Excel required."""
+"""Compact Check Point XLSX report v9.1.2. Python 3.9+, no pip or Excel required."""
 import argparse
 import gzip
 import hashlib
@@ -284,6 +284,7 @@ class Snapshot:
             raise ValueError('Snapshot incomplete. Inspect manifest.json or explicitly use --allow-incomplete.')
         self.catalog = Catalog()
         self.layers = {x['uid']: x for x in self.manifest['layers']}
+        self.root_layers = set()
         self.rules = []
         seen, paths = set(), set()
         pages = defaultdict(list)
@@ -296,7 +297,9 @@ class Snapshot:
             if hashlib.sha256(raw).hexdigest() != item['sha256']:
                 raise ValueError('Checksum mismatch: ' + item['path'])
             data = json.loads(gzip.decompress(raw).decode('utf-8'))
-            if item['kind'] != 'metadata':
+            if item['kind'] == 'metadata':
+                self.root_layers.update(refkey(layer) for layer in aslist(data.get('access-layers')) if refkey(layer))
+            else:
                 self.catalog.ingest(data)
             if 'offset' in item:
                 pages[str(path.parent)].append(item)
@@ -332,10 +335,92 @@ def walk_rules(items, section=''):
             yield from walk_rules(obj['rulebase'], obj.get('name', section))
 
 
+class RuleNumbers:
+    """Resolve GUI numbers from parent rules without changing rule identity or rows."""
+    def __init__(self, snapshot):
+        self.rules = {(layer, rule['uid']): rule for layer, _, rule in snapshot.rules}
+        self.parents = defaultdict(dict)
+        self.issues = defaultdict(list)
+        self.cache = {}
+        self.roots = set(getattr(snapshot, 'root_layers', ()))
+        layers = set(snapshot.layers)
+        # Raw rule links also work with snapshots missing manifest parent metadata.
+        for layer, _, rule in snapshot.rules:
+            layers.add(layer)
+            child = rule.get('inline-layer')
+            if child:
+                child = refkey(child)
+                layers.add(child)
+                self.parents[child][(layer, rule['uid'])] = None
+        for child, layer in snapshot.layers.items():
+            for parent in aslist(layer.get('parents')):
+                self.parents.setdefault(child, {})
+                if not isinstance(parent, dict) or not parent.get('layer') or not parent.get('rule'):
+                    self.issues[child].append('Number: invalid parent link in snapshot for ' + child)
+                    continue
+                key = (refkey(parent['layer']), refkey(parent['rule']))
+                if self.parents[child].get(key) is None:
+                    self.parents[child][key] = parent.get('number')
+        # Unreferenced layers are roots of the exported context. Package metadata
+        # additionally identifies ordered roots that are also used as inline layers.
+        self.roots.update(layers - set(self.parents))
+
+    @staticmethod
+    def segments(value):
+        if type(value) is int and value > 0:
+            return (value,)
+        if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*(?:\.[1-9][0-9]*)*', value):
+            return tuple(map(int, value.split('.')))
+        return None
+
+    def prefixes(self, layer, trail=()):
+        if layer in trail or len(trail) >= 100:
+            return (), ('Number: inline layer cycle/depth at ' + layer,)
+        if layer in self.cache:
+            return self.cache[layer]
+        paths = [()] if layer in self.roots else []
+        notes = list(self.issues.get(layer, ()))
+        for (parent_layer, parent_uid), saved_number in self.parents.get(layer, {}).items():
+            parent_rule = self.rules.get((parent_layer, parent_uid))
+            local = self.segments(parent_rule.get('rule-number')) if parent_rule else None
+            if local is None:
+                local = self.segments(saved_number)
+                if local is not None:
+                    notes.append('Number: parent rule unavailable; using manifest number for ' + parent_uid)
+            if local is None:
+                notes.append('Number: parent rule number unavailable for %s / %s' % (parent_layer, parent_uid))
+                continue
+            prefixes, errors = self.prefixes(parent_layer, trail + (layer,))
+            paths.extend(prefix + local for prefix in prefixes)
+            notes.extend(errors)
+        result = (tuple(sorted(set(paths))), tuple(unique(notes)))
+        if not any('cycle/depth' in note for note in notes):
+            self.cache[layer] = result
+        return result
+
+    def number(self, layer, rule):
+        raw = rule.get('rule-number', '')
+        local = self.segments(raw)
+        if local is None:
+            return raw, ['Number: local rule number missing or invalid']
+        prefixes, notes = self.prefixes(layer)
+        notes = list(notes)
+        if not prefixes:
+            return raw, unique(notes + ['Number: full parent path unavailable; showing local rule number'])
+        paths = sorted({prefix + local for prefix in prefixes})
+        if len(paths) > 1:
+            notes.append('Number: shared layer has multiple paths; one row retains all GUI numbers')
+        if len(paths) == 1 and prefixes == ((),):
+            return raw, unique(notes)
+        # Inline numbers are identifiers, never decimals (12.10 must stay 12.10).
+        return '\n'.join('.'.join(map(str, path)) for path in paths), unique(notes)
+
+
 class Report:
     def __init__(self, snapshot, preview):
         self.s = snapshot
         self.c = snapshot.catalog
+        self.numbers = RuleNumbers(snapshot)
         self.preview = preview
         self.entries, self.diagnostics = [], []
         self.entry_keys = {}
@@ -369,8 +454,9 @@ class Report:
         return labels, text, notes, ident
 
     def row(self, layer_id, section, rule):
-        notes, links = [], {}
-        row = [rule.get('rule-number', ''), rule['uid'], rule.get('name', ''), 'N/A']
+        number, notes = self.numbers.number(layer_id, rule)
+        links = {}
+        row = [number, rule['uid'], rule.get('name', ''), 'N/A']
         hits = rule.get('hits', {})
         if isinstance(hits, dict) and type(hits.get('value')) is int:
             row[3] = hits['value']
@@ -557,7 +643,7 @@ def build(args):
                     ['Explain', 'Click Explain to open full list. NOT and INCLUDE/EXCEPT preserve original expressions.'],
                     ['Time', 'Latest expiry for OR time groups. Без срока = unbounded. UNKNOWN = missing data.'],
                     ['Row height', 'Bounded to 110 pt. Formula bar shows the cell; full Explain is in Details.'],
-                    ['Context', 'Each layer retains its own numbering. Inline layers require parent conditions.'],
+                    ['Context', 'Inline Number uses parent-rule paths (12.3, 12.3.2). Shared layers may have multiple paths. Parent conditions apply.'],
                     ['Errors', '\n'.join(meta.get('errors', [])) or 'None']]
             info = [[key, part] for key, value in info for part in (list(chunks(str(value))) or [''])]
             filename = 'rules_%03d.xlsx' % (start // args.rows_per_file + 1)
