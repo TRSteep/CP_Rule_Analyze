@@ -1,0 +1,46 @@
+# Local credentials and SSH trust
+.env
+.env.*
+known_hosts
+sid*.txt
+session*.txt
+*.pem
+*.key
+*.p12
+*.pfx
+
+# JSON may contain credentials or SMS data; only explicit public templates/inventory
+*.json
+!settings.example.json
+!DEPENDENCIES.json
+*.json.gz
+*.jsonl
+*.jsonl.gz
+
+# Runtime, dependencies, temporary files
+runtime/
+_vendor/
+wheels/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+
+# SMS snapshots, inputs and generated reports
+snapshots/
+result/
+input/
+*.xlsx
+*.xls
+*.csv
+*.tsv
+
+# Local release archives and prior versions
+*.zip
+/checkpoint_offline_*
+/checkpoint_portable_*
+/checkpoint_*_update*
+/release_verify*
+/MANUAL_CHECK_SMS_v9.txt

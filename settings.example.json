@@ -1,0 +1,33 @@
+{
+  "ssh": {
+    "host": "SMS_IP",
+    "port": 22,
+    "username": "ssh_user",
+    "password": "",
+    "host_key_sha256": ""
+  },
+  "api": {
+    "username": "api_admin",
+    "password": "",
+    "domain": "",
+    "management": "127.0.0.1",
+    "port": 443
+  },
+  "shell": {
+    "mode": "auto",
+    "expert_password": "",
+    "mgmt_cli": "mgmt_cli"
+  },
+  "export": {
+    "packages": [],
+    "layers": [],
+    "hits_from": "2026-01-01",
+    "hits_to": "",
+    "hits_target": "",
+    "all_objects": true,
+    "page_size": 100,
+    "timeout": 180,
+    "retries": 2,
+    "output": "snapshots"
+  }
+}

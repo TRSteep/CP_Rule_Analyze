@@ -1,0 +1,378 @@
+"""Offline regression tests, no Check Point server or third-party packages."""
+import argparse
+import contextlib
+import io
+import copy
+import gzip
+import hashlib
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+import xml.etree.ElementTree as ET
+
+import build_report as b
+import collect_checkpoint as c
+
+
+def uid(number):
+    return '00000000-0000-0000-0000-%012d' % number
+
+
+def fixture_objects():
+    return [
+        {'uid': uid(1), 'name': 'LAN', 'type': 'network', 'subnet4': '10.20.30.0', 'subnet-mask': '255.255.255.0'},
+        {'uid': uid(2), 'name': 'Server', 'type': 'host', 'ipv4-address': '192.0.2.10'},
+        {'uid': uid(3), 'name': 'Web', 'type': 'service-tcp', 'port': '443,8000-8010'},
+        {'uid': uid(4), 'name': 'DNS', 'type': 'service-udp', 'port': '53'},
+        {'uid': uid(5), 'name': 'Apps', 'type': 'service-group', 'members': [uid(3), uid(4)]},
+        {'uid': uid(6), 'name': 'Expires', 'type': 'time', 'end-never': False,
+         'end': {'iso-8601': '2026-12-31T21:00:00+03:00'}},
+        {'uid': uid(7), 'name': 'Any', 'type': 'CpmiAnyObject'},
+        {'uid': uid(8), 'name': 'Accept', 'type': 'RulebaseAction'},
+        {'uid': uid(9), 'name': 'Sources', 'type': 'group', 'members': [uid(1), uid(2), uid(1)]},
+        {'uid': uid(10), 'name': 'V6', 'type': 'network', 'subnet6': '2001:db8::', 'mask-length6': 64},
+        {'uid': uid(11), 'name': 'Range', 'type': 'address-range', 'ipv4-address-first': '198.51.100.1', 'ipv4-address-last': '198.51.100.20'},
+        {'uid': uid(12), 'name': 'Exclude', 'type': 'group-with-exclusion', 'include': uid(9), 'except': uid(2)},
+    ]
+
+
+def fixture_rule(number=1):
+    return {'uid': uid(100 + number), 'type': 'access-rule', 'rule-number': number,
+            'name': 'Temporary HTTPS', 'source': [uid(9)], 'destination': [uid(2)],
+            'service': [uid(5)], 'time': [uid(6)], 'hits': {'value': 0},
+            'comments': '=literal comment', 'enabled': True, 'action': uid(8)}
+
+
+def snapshot(root, rules=None, objects=None):
+    root.mkdir(parents=True, exist_ok=True)
+    rule_list = rules or [fixture_rule()]
+    data = {'from': 1, 'to': len(rule_list), 'total': len(rule_list), 'rulebase': rule_list,
+            'objects-dictionary': objects or fixture_objects()}
+    path = root / 'rules.json.gz'
+    with gzip.open(path, 'wt', encoding='utf-8') as out:
+        json.dump(data, out)
+    manifest = {'format': 'checkpoint-portable-v8', 'complete': True, 'errors': [],
+                'files': [{'path': path.name, 'kind': 'rules', 'layer': uid(99), 'offset': 0,
+                           'end': len(rule_list), 'total': len(rule_list),
+                           'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}],
+                'layers': [{'uid': uid(99), 'name': 'Network', 'packages': ['Office']}],
+                'rule_count': len(rule_list), 'hits': {'from': '2026-01-01', 'to': '2026-11-17T12:00', 'target': 'cluster'}}
+    (root / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    return root
+
+
+class ResolutionTests(unittest.TestCase):
+    def setUp(self):
+        self.cat = b.Catalog()
+        self.cat.ingest(fixture_objects())
+
+    def test_network_masks_ipv6_ranges_and_deduplication(self):
+        values, notes = self.cat.expand(uid(9), 'address')
+        self.assertEqual(set(values), {'10.20.30.0/24', '192.0.2.10'})
+        self.assertFalse(notes)
+        self.assertEqual(self.cat.expand(uid(10), 'address')[0], ('2001:db8::/64',))
+        self.assertEqual(self.cat.expand(uid(11), 'address')[0], ('198.51.100.1-198.51.100.20',))
+
+    def test_services_and_nested_groups(self):
+        self.assertEqual(set(self.cat.expand(uid(5), 'service')[0]), {'443/TCP', '8000-8010/TCP', '53/UDP'})
+        self.cat.ingest({'uid': uid(20), 'type': 'service-group', 'name': 'Nested', 'members': [uid(5)]})
+        self.assertEqual(set(self.cat.expand(uid(20), 'service')[0]), {'443/TCP', '8000-8010/TCP', '53/UDP'})
+
+    def test_missing_mask_never_becomes_host(self):
+        self.cat.ingest({'uid': uid(21), 'name': 'Bad', 'type': 'network', 'subnet4': '10.0.0.0'})
+        values, notes = self.cat.expand(uid(21), 'address')
+        self.assertNotIn('10.0.0.0', values)
+        self.assertTrue(any('mask' in n for n in notes))
+
+    def test_enriched_exclusion_references_are_not_conflicts(self):
+        self.cat.ingest({'uid': uid(12), 'name': 'Exclude', 'type': 'group-with-exclusion',
+                         'include': {'uid': uid(9), 'name': 'Sources', 'type': 'group'},
+                         'except': {'uid': uid(2), 'name': 'Server', 'type': 'host'}})
+        self.assertFalse(self.cat.conflicts)
+        self.cat.ingest({'uid': uid(1), 'subnet-mask': '255.255.0.0'})
+        self.assertTrue(self.cat.conflicts)
+
+    def test_cycle_and_unknown_not_silent(self):
+        self.cat.ingest([{'uid': uid(22), 'name': 'Loop', 'type': 'group', 'members': [uid(22)]}])
+        self.assertTrue(any('cycle' in n for n in self.cat.expand(uid(22), 'address')[1]))
+        self.assertTrue(self.cat.expand(uid(999), 'service')[1])
+
+    def test_exclusion_is_expression_not_union(self):
+        values, notes = self.cat.expand(uid(12), 'address')
+        self.assertIn('EXCEPT: 192.0.2.10', values)
+        self.assertIn('INCLUDE: 10.20.30.0/24', values)
+        self.assertTrue(notes)
+
+    def test_time_date_time_and_wall_clock(self):
+        self.assertEqual(self.cat.expand(uid(6), 'time')[0], ('2026.12.31 21:00',))
+        self.assertEqual(b.parse_end({'date': '31-Dec-2026', 'time': '21:00'}), datetime(2026, 12, 31, 21))
+        self.assertEqual(b.time_values({'uid': 't', 'name': 'forever', 'end-never': True})[0], ['NEVER'])
+        self.assertTrue(b.time_values({'uid': 't', 'name': 'bad'})[1])
+
+    def test_icmp_rpc_application_and_source_port(self):
+        self.assertEqual(b.service_values({'uid': 's', 'type': 'service-icmp', 'icmp-type': 8})[0], ['ICMP: icmp-type=8'])
+        self.assertIn('src=1024-65535', b.service_values({'uid': 's', 'type': 'service-tcp', 'port': '443', 'source-port': '1024-65535'})[0][0])
+        self.assertTrue(b.service_values({'uid': 'a', 'name': 'App', 'type': 'application-site'})[1])
+        self.assertEqual(b.service_values({'uid': 'o', 'type': 'service-other', 'ip-protocol': 6, 'match': 'tcp'}), (['IP protocol TCP [match=tcp]'], []))
+        self.assertTrue(b.service_values({'uid': 'r', 'name': 'RPC', 'type': 'service-rpc'})[1])
+
+
+class WorkbookTests(unittest.TestCase):
+    def test_end_to_end_split_hyperlinks_styles_and_typed_values(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = [fixture_rule(i) for i in range(1, 4)]
+            rules[1].pop('hits')
+            rules[1]['source-negate'] = True
+            rules[2]['comments'] = 'long ' + '\U0001f600' * 20000
+            snap = snapshot(root / 'snapshot', rules)
+            s = b.Snapshot(snap)
+            report = b.Report(s, 6)
+            row, links = report.row(uid(99), '', rules[0])
+            self.assertEqual(row[3], 0)
+            self.assertEqual(row[10], datetime(2026, 12, 31, 21))
+            self.assertEqual(report.row(uid(99), '', rules[1])[0][3], 'N/A')
+            self.assertTrue(report.row(uid(99), '', rules[1])[0][4].startswith('NOT'))
+            self.assertEqual(b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False,
+                                                      output=root / 'out', preview_lines=2, rows_per_file=2)), 0)
+            folder = next((root / 'out').iterdir())
+            self.assertEqual(len(list(folder.glob('*.xlsx'))), 2)
+            with ZipFile(folder / 'rules_001.xlsx') as z:
+                for name in z.namelist():
+                    ET.fromstring(z.read(name))
+                sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+                ns = {'m': b.NS}
+                self.assertIsNotNone(sheet.find('m:autoFilter', ns))
+                self.assertIsNotNone(sheet.find('m:sheetViews/m:sheetView/m:pane', ns))
+                self.assertGreater(len(sheet.findall('m:hyperlinks/m:hyperlink', ns)), 0)
+                self.assertEqual(sheet.find('.//m:c[@r="D2"]/m:v', ns).text, '0')
+                self.assertEqual(sheet.find('.//m:c[@r="K2"]', ns).get('s'), '13')
+                self.assertEqual(sheet.find('.//m:c[@r="L2"]', ns).get('t'), 'inlineStr')
+                self.assertFalse(sheet.findall('.//m:f', ns))
+                styles = ET.fromstring(z.read('xl/styles.xml'))
+                self.assertEqual(len(styles.find('m:fills', ns)), 14)
+                detail = z.read('xl/worksheets/sheet2.xml').decode('utf-8')
+                self.assertIn('53/UDP', detail)
+                self.assertIn('8000-8010/TCP', detail)
+            with gzip.open(folder / 'explanations.jsonl.gz', 'rt', encoding='utf-8') as f:
+                entries = [json.loads(line) for line in f]
+            self.assertTrue(any(e['values'] == [rules[2]['comments']] for e in entries))
+
+    def test_checksums_and_incomplete_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = snapshot(Path(temp) / 'snap')
+            (root / 'rules.json.gz').write_bytes(b'damaged')
+            with self.assertRaisesRegex(ValueError, 'Checksum'):
+                b.Snapshot(root)
+        with tempfile.TemporaryDirectory() as temp:
+            root = snapshot(Path(temp) / 'snap')
+            m = json.loads((root / 'manifest.json').read_text())
+            m['complete'] = False
+            (root / 'manifest.json').write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                b.Snapshot(root)
+            self.assertEqual(len(b.Snapshot(root, True).rules), 1)
+
+    def test_large_repeated_group_is_stored_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            objects = fixture_objects()
+            hosts = [{'uid': uid(1000 + i), 'name': 'H%d' % i, 'type': 'host',
+                      'ipv4-address': '10.%d.%d.%d' % (i // 65536, i // 256 % 256, i % 256)} for i in range(1000)]
+            objects.extend(hosts)
+            objects[8]['members'] = [o['uid'] for o in hosts]
+            s = b.Snapshot(snapshot(Path(temp) / 'snap', objects=objects))
+            r = b.Report(s, 6)
+            for i in range(200):
+                row, links = r.row(uid(99), '', fixture_rule())
+            self.assertEqual(len(r.entries), 4)
+            self.assertLess(len(row[5]), 800)
+            self.assertEqual(len(r.entries[0]['values']), 1000)
+
+
+class CollectionTests(unittest.TestCase):
+    def make(self, root):
+        return c.Collector(argparse.Namespace(output=root, hits_from='2026-01-01',
+            hits_to='2026-11-17T12:00', hits_target=None, ssh_target='jump-mgmt',
+            domain_label='test', page_size=2, retries=0, timeout=5,
+            mgmt_cli='/opt/bin/mgmt_cli', sid_file='/home/reader/session.json'))
+
+    def test_pagination_and_reduced_page_size(self):
+        with tempfile.TemporaryDirectory() as temp:
+            coll = self.make(Path(temp))
+            calls = []
+            def api(command, **payload):
+                calls.append(payload.copy())
+                if payload['limit'] > 1:
+                    raise ValueError('truncated JSON')
+                off = payload['offset']
+                return {'from': off + 1, 'to': off + 1, 'total': 3, 'objects': [fixture_objects()[off]]}
+            coll.call = api
+            self.assertEqual(len(coll.pages('show-hosts', 'objects', 'objects/hosts', 'objects')), 3)
+            self.assertEqual([x['offset'] for x in coll.m['files']], [0, 1, 2])
+            self.assertFalse(coll.m['complete'])
+
+    def test_explicit_empty_collections_allow_missing_or_null_bounds(self):
+        replies = [
+            {'objects': [], 'total': 0},
+            {'objects': [], 'total': 0, 'from': None, 'to': None},
+            {'objects': [], 'total': 0, 'from': 0, 'to': 0},
+            {'objects': [], 'total': 0, 'from': 1, 'to': 0},
+            {'objects': [], 'total': 0, 'from': None, 'to': 0},
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temp:
+                coll = self.make(Path(temp))
+                calls = []
+                def api(*args, **kwargs):
+                    calls.append(kwargs)
+                    return copy.deepcopy(reply)
+                coll.call = api
+                self.assertEqual(coll.pages('show-time-groups', 'objects', 'objects/time-groups', 'objects'), [])
+                self.assertEqual(len(calls), 1)
+                page = coll.m['files'][0]
+                self.assertEqual((page['offset'], page['end'], page['total']), (0, 0, 0))
+                with gzip.open(coll.root / page['path'], 'rt', encoding='utf-8') as inp:
+                    self.assertEqual(json.load(inp), reply)
+
+    def test_empty_list_without_explicit_integer_zero_is_not_complete(self):
+        for total in ('missing', None, False, '0', -1, 0.0):
+            with self.subTest(total=total), tempfile.TemporaryDirectory() as temp:
+                coll = self.make(Path(temp))
+                reply = {'objects': []}
+                if total != 'missing':
+                    reply['total'] = total
+                coll.call = lambda *args, **kwargs: reply
+                with self.assertRaisesRegex(ValueError, 'integer total'):
+                    coll.pages('show-time-groups', 'objects', 'objects/time-groups', 'objects')
+                self.assertFalse(coll.m['files'])
+
+    def test_empty_collection_must_not_contradict_objects_or_boundaries(self):
+        replies = [
+            {'objects': [fixture_objects()[0]], 'total': 0},
+            {'objects': [], 'total': 0, 'to': 1},
+            {'objects': [], 'total': 0, 'from': 2},
+            {'objects': [], 'total': 0, 'from': False, 'to': 0},
+        ]
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temp:
+                coll = self.make(Path(temp))
+                coll.call = lambda *args, **kwargs: reply
+                with self.assertRaisesRegex(ValueError, 'inconsistent'):
+                    coll.pages('show-time-groups', 'objects', 'objects/time-groups', 'objects')
+                self.assertFalse(coll.m['files'])
+
+    def test_nonempty_collection_still_requires_bounds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            coll = self.make(Path(temp))
+            coll.call = lambda *args, **kwargs: {'objects': [fixture_objects()[0]], 'total': 1}
+            with self.assertRaisesRegex(ValueError, 'nonempty collection') as error:
+                coll.pages('show-hosts', 'objects', 'objects/hosts', 'objects')
+            self.assertIn('total=1', str(error.exception))
+            self.assertFalse(coll.m['files'])
+
+    def test_no_progress_and_total_change_are_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            coll = self.make(Path(temp))
+            coll.call = lambda *a, **kw: {'from': 1, 'to': 0, 'total': 3, 'objects': []}
+            with self.assertRaisesRegex(ValueError, 'gap/overlap'):
+                coll.pages('show-hosts', 'objects', 'objects/hosts', 'objects')
+            replies = iter([{'from': 1, 'to': 2, 'total': 3, 'objects': fixture_objects()[:2]}, {'from': 3, 'to': 3, 'total': 4, 'objects': fixture_objects()[2:3]}])
+            coll.call = lambda *a, **kw: next(replies)
+            with self.assertRaisesRegex(ValueError, 'total changed'):
+                coll.pages('show-hosts', 'objects', 'objects/changed', 'objects')
+
+    def test_complete_collection_including_packages_inline_and_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            coll = self.make(root / 'snapshots')
+            coll.a.object_types = 'hosts,time-groups'
+            coll.a.all_objects = True
+            coll.a.layer = None
+            coll.a.package = None
+            objects = fixture_objects()
+            calls = []
+            def api(command, **payload):
+                calls.append((command, payload))
+                if command == 'show-time-groups':
+                    return {'objects': [], 'total': 0}
+                if command == 'show-session':
+                    return {'uid': uid(900), 'type': 'session', 'name': 'reader'}
+                if command == 'show-package':
+                    return {'uid': uid(90), 'name': 'Office',
+                            'access-layers': [{'uid': uid(99), 'name': 'Network'}]}
+                if command == 'show-object':
+                    return {'object': next(o for o in objects if o['uid'] == payload['uid'])}
+                if command == 'show-packages':
+                    key, items = 'packages', [{'uid': uid(90), 'name': 'Office'}]
+                elif command == 'show-access-rulebase':
+                    key = 'rulebase'
+                    item = fixture_rule(1 if payload['uid'] == uid(99) else 2)
+                    if payload['uid'] == uid(99):
+                        item['inline-layer'] = uid(98)
+                    items = [item]
+                else:
+                    key, items = 'objects', objects
+                offset = payload['offset']
+                selected = items[offset:offset + payload['limit']]
+                result = {'from': offset + 1, 'to': offset + len(selected),
+                          'total': len(items), key: selected}
+                if key == 'rulebase':
+                    result['objects-dictionary'] = objects
+                return result
+            coll.call = api
+            self.assertEqual(coll.run(), 0)
+            self.assertTrue(coll.m['complete'])
+            self.assertEqual(coll.m['rule_count'], 2)
+            self.assertEqual(len(coll.m['layers']), 2)
+            loaded = b.Snapshot(coll.root)
+            self.assertEqual(len(loaded.rules), 2)
+            self.assertEqual(b.build(argparse.Namespace(snapshot=coll.root, allow_incomplete=False,
+                            output=root / 'result', preview_lines=6, rows_per_file=5000)), 0)
+            self.assertTrue(all(cmd.startswith('show-') for cmd, _ in calls))
+            self.assertTrue(any(cmd == 'show-objects' for cmd, _ in calls))
+
+    def test_run_prints_recorded_errors_before_final_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            coll = self.make(Path(temp))
+            def fail(*args, **kwargs):
+                raise ValueError('API test_denied')
+            coll.call = fail
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(coll.run(), 2)
+            self.assertIn('ERROR 1/1: API test_denied', output.getvalue())
+            self.assertIn('Complete: False; errors: 1', output.getvalue())
+
+    def test_api_permission_error_does_not_reduce_pages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            coll = self.make(Path(temp))
+            calls = []
+            def api(*a, **kw):
+                calls.append(kw)
+                raise ValueError('API generic_err_no_permissions')
+            coll.call = api
+            with self.assertRaises(ValueError):
+                coll.pages('show-hosts', 'objects', 'objects/hosts', 'objects')
+            self.assertEqual(len(calls), 1)
+
+    def test_ssh_quotes_arguments_without_shell_on_jump(self):
+        with tempfile.TemporaryDirectory() as temp:
+            coll = self.make(Path(temp))
+            coll.a.sid_file = '/home/reader/a b/session.json'
+            with patch.object(c.subprocess, 'run', return_value=argparse.Namespace(
+                    returncode=0, stdout=b'{"objects": []}', stderr=b'')) as run:
+                coll.call('show-hosts', limit=1)
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[0], 'ssh')
+                self.assertIn("'/home/reader/a b/session.json'", argv[-1])
+                self.assertNotIn('shell', run.call_args.kwargs)
+            with self.assertRaises(ValueError):
+                coll.call('publish')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
