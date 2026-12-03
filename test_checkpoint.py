@@ -2,13 +2,14 @@
 import argparse
 import contextlib
 import io
+import os
 import copy
 import gzip
 import hashlib
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -222,6 +223,121 @@ class InlineNumberTests(unittest.TestCase):
                 self.assertEqual(sheet.find('.//m:c[@r="B3"]/m:is/m:t', ns).text, child['uid'])
                 self.assertEqual(len(sheet.findall('m:sheetData/m:row', ns)), 3)
             self.assertEqual(json.loads((folder / 'report.json').read_text())['rule_count'], 2)
+
+
+class LatestSnapshotTests(unittest.TestCase):
+    def dated(self, parent, name, started, complete=True, rule_number=1):
+        path = snapshot(parent / name, rules=[fixture_rule(rule_number)])
+        manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+        if started is not None:
+            manifest['started'] = started
+        manifest['complete'] = complete
+        (path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        return path.resolve()
+
+    def test_latest_uses_collection_date_not_copy_modification_time(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            old = self.dated(parent, 'snapshot-20261201-120000-000000', '2026-12-01T12:00:00Z')
+            new = self.dated(parent, 'snapshot-20261203-120000-000000', '2026-12-03T12:00:00Z')
+            os.utime(old, (2000000000, 2000000000))
+            os.utime(old / 'manifest.json', (2000000000, 2000000000))
+            (parent / 'snapshot-20991231-235959-000000').mkdir()
+            self.assertEqual(b.latest_snapshot(parent), new)
+
+    def test_manifest_dates_are_compared_with_time_zones(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            self.dated(parent, 'snapshot-20261203-150000-000000', '2026-12-03T15:00:00+03:00')
+            later = self.dated(parent, 'renamed-snapshot', '2026-12-03T13:00:00Z')
+            self.assertEqual(b.latest_snapshot(parent), later)
+            self.assertEqual(b.snapshot_date(later), datetime(2026, 12, 3, 13, tzinfo=timezone.utc))
+
+    def test_missing_or_invalid_started_falls_back_to_folder_date(self):
+        for started in (None, 'invalid-date'):
+            with self.subTest(started=started), tempfile.TemporaryDirectory() as temp:
+                parent = Path(temp)
+                self.dated(parent, 'snapshot-20261201-120000', started)
+                newer = self.dated(parent, 'snapshot-20261203-120000-000001', started)
+                self.assertEqual(b.latest_snapshot(parent), newer)
+
+    def test_missing_directory_and_no_snapshot_have_clear_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            with self.assertRaisesRegex(ValueError, 'Snapshots directory not found'):
+                b.latest_snapshot(parent / 'absent')
+            with self.assertRaisesRegex(ValueError, 'No snapshots with manifest.json'):
+                b.latest_snapshot(parent)
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(b.main(['--snapshots-dir', str(parent)]), 2)
+            self.assertIn('--snapshot PATH', output.getvalue())
+
+    def test_explicit_snapshot_has_priority_and_does_not_scan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            old = self.dated(parent, 'old', '2026-12-01T12:00:00Z')
+            self.dated(parent, 'new', '2026-12-03T12:00:00Z')
+            with patch.object(b, 'latest_snapshot', side_effect=AssertionError('must not scan')) as choose, \
+                    patch.object(b, 'build', return_value=0) as build, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(b.main(['--snapshot', str(old), '--snapshots-dir', str(parent)]), 0)
+            choose.assert_not_called()
+            self.assertEqual(build.call_args.args[0].snapshot, old)
+
+    def test_no_snapshot_flag_uses_snapshots_next_to_script(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            selected = self.dated(base / 'snapshots', 'latest', '2026-12-03T12:00:00Z')
+            output = io.StringIO()
+            with patch.object(b, 'BASE', base), patch.object(b, 'build', return_value=0) as build, \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(b.main([]), 0)
+            self.assertEqual(build.call_args.args[0].snapshot, selected)
+            self.assertIn('Auto-selected snapshot: ' + str(selected), output.getvalue())
+
+    def test_latest_incomplete_is_not_replaced_by_older_complete_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            parent = base / 'snapshots'
+            self.dated(parent, 'old', '2026-12-01T12:00:00Z', rule_number=1)
+            selected = self.dated(parent, 'new', '2026-12-03T12:00:00Z', complete=False, rule_number=2)
+            arguments = ['--snapshots-dir', str(parent), '--output', str(base / 'result'), '--rows-per-file', '10000']
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                self.assertEqual(b.main(arguments), 2)
+            self.assertIn(str(selected), stdout.getvalue())
+            self.assertIn('Snapshot incomplete', stderr.getvalue())
+            self.assertFalse((base / 'result').exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(b.main(arguments + ['--allow-incomplete']), 0)
+            result = next((base / 'result').iterdir())
+            self.assertFalse(json.loads((result / 'report.json').read_text())['complete'])
+            with ZipFile(result / 'rules_001.xlsx') as z:
+                sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+                ns = {'m': b.NS}
+                self.assertEqual(sheet.find('.//m:c[@r="B2"]/m:is/m:t', ns).text, fixture_rule(2)['uid'])
+                self.assertIn('INCOMPLETE SNAPSHOT', z.read('xl/worksheets/sheet1.xml').decode('utf-8'))
+
+    def test_corrupt_latest_manifest_is_not_silently_skipped(self):
+        for content in ('{broken', '[]', 'null'):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as temp:
+                parent = Path(temp)
+                self.dated(parent, 'snapshot-20260101-120000-000000', '2026-01-01T12:00:00Z')
+                bad = parent / 'snapshot-20261203-120000-000000'
+                bad.mkdir()
+                (bad / 'manifest.json').write_text(content, encoding='utf-8')
+                self.assertEqual(b.latest_snapshot(parent), bad.resolve())
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    self.assertEqual(b.main(['--snapshots-dir', str(parent)]), 2)
+                self.assertIn(str(bad.resolve()), output.getvalue())
+
+    def test_snapshot_without_any_date_requires_explicit_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            self.dated(parent, 'undated', None)
+            with self.assertRaisesRegex(ValueError, 'select it explicitly with --snapshot'):
+                b.latest_snapshot(parent)
 
 
 class ResolutionTests(unittest.TestCase):

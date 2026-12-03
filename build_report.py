@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact Check Point XLSX report v9.1.2. Python 3.9+, no pip or Excel required."""
+"""Compact Check Point XLSX report v9.1.3. Python 3.9+, no pip or Excel required."""
 import argparse
 import gzip
 import hashlib
@@ -9,10 +9,12 @@ import math
 import re
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 from zipfile import ZipFile, ZIP_DEFLATED
+
+BASE = Path(__file__).resolve().parent
 
 HEADERS = ['Number', 'UID', 'Rulename', 'Hits', 'SRC objects', 'SRC Explain',
            'DST objects', 'DST Explain', 'App objects', 'App Explain', 'Time', 'Comments',
@@ -278,7 +280,7 @@ class Snapshot:
     def __init__(self, root, allow_incomplete=False):
         self.root = root.resolve()
         self.manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8-sig'))
-        if self.manifest.get('format') != 'checkpoint-portable-v8':
+        if not isinstance(self.manifest, dict) or self.manifest.get('format') != 'checkpoint-portable-v8':
             raise ValueError('Unsupported snapshot format')
         if not self.manifest.get('complete') and not allow_incomplete:
             raise ValueError('Snapshot incomplete. Inspect manifest.json or explicitly use --allow-incomplete.')
@@ -675,17 +677,59 @@ def detail_sheet(index, rows):
             [16, 36, 65, 70], [0, 5, 5, 5], {})
 
 
-def main():
+def snapshot_date(path):
+    """Use collection start time, so copying/touching a snapshot cannot make it newer."""
+    manifest = path / 'manifest.json'
+    try:
+        data = json.loads(manifest.read_text(encoding='utf-8-sig'))
+        started = data.get('started') if isinstance(data, dict) else None
+    except (ValueError, UnicodeError):
+        # Keep a malformed but dated latest snapshot in the selection. Snapshot
+        # validation must report its error instead of silently choosing an older one.
+        started = None
+    if isinstance(started, str):
+        try:
+            return datetime.fromisoformat(started.replace('Z', '+00:00')).astimezone(timezone.utc)
+        except ValueError:
+            pass
+    for fmt in ('snapshot-%Y%m%d-%H%M%S-%f', 'snapshot-%Y%m%d-%H%M%S'):
+        try:
+            return datetime.strptime(path.name, fmt).astimezone(timezone.utc)
+        except ValueError:
+            pass
+    raise ValueError('Cannot determine snapshot date: %s; select it explicitly with --snapshot' % path)
+
+
+def latest_snapshot(directory):
+    directory = directory.resolve()
+    if not directory.is_dir():
+        raise ValueError('Snapshots directory not found: %s; use --snapshot PATH or --snapshots-dir DIR' % directory)
+    candidates = [(snapshot_date(path), path.resolve()) for path in directory.iterdir()
+                  if path.is_dir() and (path / 'manifest.json').is_file()]
+    if not candidates:
+        raise ValueError('No snapshots with manifest.json found in %s; use --snapshot PATH or --snapshots-dir DIR' % directory)
+    return max(candidates, key=lambda item: (item[0], item[1].name.casefold(), str(item[1])))[1]
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--snapshot', required=True, type=Path)
+    p.add_argument('--snapshot', type=Path, help='Snapshot path; default: latest snapshot in --snapshots-dir')
+    p.add_argument('--snapshots-dir', type=Path, default=BASE / 'snapshots',
+                   help='Directory searched when --snapshot is omitted (default: snapshots next to this script)')
     p.add_argument('--output', type=Path, default=Path('result'))
     p.add_argument('--rows-per-file', type=int, default=5000)
     p.add_argument('--preview-lines', type=int, default=6)
     p.add_argument('--allow-incomplete', action='store_true')
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if not 1 <= args.rows_per_file <= 100000 or not 1 <= args.preview_lines <= 30:
         p.error('rows-per-file: 1..100000; preview-lines: 1..30')
     try:
+        if args.snapshot is None:
+            args.snapshot = latest_snapshot(args.snapshots_dir)
+            print('Auto-selected snapshot: ' + str(args.snapshot), flush=True)
+        else:
+            args.snapshot = args.snapshot.resolve()
+            print('Snapshot: ' + str(args.snapshot), flush=True)
         return build(args)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         print('ERROR: ' + str(exc), file=sys.stderr)
