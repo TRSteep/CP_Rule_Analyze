@@ -57,6 +57,7 @@ def snapshot(root, rules=None, objects=None):
     with gzip.open(path, 'wt', encoding='utf-8') as out:
         json.dump(data, out)
     manifest = {'format': 'checkpoint-portable-v8', 'complete': True, 'errors': [],
+                'started': '2026-11-17T12:00:00+00:00',
                 'files': [{'path': path.name, 'kind': 'rules', 'layer': uid(99), 'offset': 0,
                            'end': len(rule_list), 'total': len(rule_list),
                            'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}],
@@ -69,6 +70,7 @@ def snapshot(root, rules=None, objects=None):
 def layered_snapshot(root, layer_rules, metadata_parents=None, ordered_roots=None):
     root.mkdir(parents=True, exist_ok=True)
     manifest = {'format': 'checkpoint-portable-v8', 'complete': True, 'errors': [],
+                'started': '2026-11-17T12:00:00+00:00',
                 'files': [], 'layers': [], 'rule_count': sum(len(v) for v in layer_rules.values()),
                 'hits': {'from': '2026-01-01', 'to': '2026-11-27T12:00', 'target': 'cluster'}}
     def store(name, data, item):
@@ -214,7 +216,7 @@ class InlineNumberTests(unittest.TestCase):
                 b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False, output=root / 'out',
                                           preview_lines=6, rows_per_file=10000))
             folder = next((root / 'out').iterdir())
-            with ZipFile(folder / 'rules_001.xlsx') as z:
+            with ZipFile(folder / '2026-11-17_export_001.xlsx') as z:
                 sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
                 ns = {'m': b.NS}
                 cell = sheet.find('.//m:c[@r="A3"]', ns)
@@ -231,6 +233,8 @@ class LatestSnapshotTests(unittest.TestCase):
         manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
         if started is not None:
             manifest['started'] = started
+        else:
+            manifest.pop('started', None)
         manifest['complete'] = complete
         (path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         return path.resolve()
@@ -312,7 +316,7 @@ class LatestSnapshotTests(unittest.TestCase):
                 self.assertEqual(b.main(arguments + ['--allow-incomplete']), 0)
             result = next((base / 'result').iterdir())
             self.assertFalse(json.loads((result / 'report.json').read_text())['complete'])
-            with ZipFile(result / 'rules_001.xlsx') as z:
+            with ZipFile(result / '2026-12-03_export_001.xlsx') as z:
                 sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
                 ns = {'m': b.NS}
                 self.assertEqual(sheet.find('.//m:c[@r="B2"]/m:is/m:t', ns).text, fixture_rule(2)['uid'])
@@ -396,6 +400,55 @@ class ResolutionTests(unittest.TestCase):
         self.assertTrue(b.service_values({'uid': 'r', 'name': 'RPC', 'type': 'service-rpc'})[1])
 
 
+class ExportFilenameTests(unittest.TestCase):
+    def test_split_filenames_use_snapshot_folder_date_and_match_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            snap = snapshot(base / 'snapshot-20261117-003000-123456',
+                            rules=[fixture_rule(1), fixture_rule(2)])
+            manifest = json.loads((snap / 'manifest.json').read_text(encoding='utf-8'))
+            # Local collection date is Nov 17 even though the stored UTC time is Nov 16.
+            manifest['started'] = '2026-11-16T21:30:00+00:00'
+            (snap / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False,
+                    output=base / 'out', preview_lines=6, rows_per_file=1)), 0)
+            folder = next((base / 'out').iterdir())
+            expected = ['2026-11-17_export_001.xlsx', '2026-11-17_export_002.xlsx']
+            self.assertEqual(sorted(p.name for p in folder.glob('*.xlsx')), expected)
+            summary = json.loads((folder / 'report.json').read_text())
+            self.assertEqual(summary['workbooks'], expected)
+            self.assertEqual(summary['rule_count'], 2)
+            for name in expected:
+                with ZipFile(folder / name) as archive:
+                    self.assertIsNone(archive.testzip())
+
+    def test_renamed_snapshot_uses_manifest_date_without_pc_timezone_conversion(self):
+        for started, expected in [('2026-12-03T00:30:00+03:00', '2026-12-03'),
+                                  ('2026-12-02T21:30:00Z', '2026-12-02')]:
+            with self.subTest(started=started), tempfile.TemporaryDirectory() as temp:
+                snap = snapshot(Path(temp) / 'renamed-snapshot')
+                manifest = json.loads((snap / 'manifest.json').read_text(encoding='utf-8'))
+                manifest['started'] = started
+                (snap / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+                self.assertEqual(b.snapshot_filename_date(b.Snapshot(snap)), expected)
+
+    def test_explicit_undated_snapshot_is_exported_with_a_warning(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            snap = snapshot(base / 'undated-snapshot')
+            manifest = json.loads((snap / 'manifest.json').read_text(encoding='utf-8'))
+            manifest.pop('started')
+            (snap / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False,
+                    output=base / 'out', preview_lines=6, rows_per_file=10000)), 0)
+            folder = next((base / 'out').iterdir())
+            self.assertTrue((folder / 'undated_export_001.xlsx').is_file())
+            self.assertIn('WARNING: snapshot date unavailable', output.getvalue())
+
+
 class WorkbookTests(unittest.TestCase):
     def test_end_to_end_split_hyperlinks_styles_and_typed_values(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -416,7 +469,7 @@ class WorkbookTests(unittest.TestCase):
                                                       output=root / 'out', preview_lines=2, rows_per_file=2)), 0)
             folder = next((root / 'out').iterdir())
             self.assertEqual(len(list(folder.glob('*.xlsx'))), 2)
-            with ZipFile(folder / 'rules_001.xlsx') as z:
+            with ZipFile(folder / '2026-11-17_export_001.xlsx') as z:
                 for name in z.namelist():
                     ET.fromstring(z.read(name))
                 sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))

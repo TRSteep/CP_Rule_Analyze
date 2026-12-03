@@ -1,4 +1,4 @@
-# Принцип работы Check Point portable v9.1.3
+# Принцип работы Check Point portable v9.1.4
 
 ## Два этапа
 
@@ -123,3 +123,7 @@ if (-not (Test-Path settings.json)) { Copy-Item settings.example.json settings.j
 ~~~
 
 CMD-обёртки рассчитаны на portable-комплект с runtime/python.exe. requirements.txt фиксирует зависимости и SHA256 Windows x64 / CPython 3.13 wheels; иные платформы потребуют подходящих дистрибутивов. Хеши взяты из DEPENDENCIES.json.
+
+## Имена файлов отчёта
+
+Части XLSX называются YYYY-MM-DD_export_001.xlsx, YYYY-MM-DD_export_002.xlsx и далее. Дата берётся из стандартного имени папки Snapshot (день начала сбора). Если папка переименована, используется календарная дата started из manifest.json, без перевода в часовой пояс рабочего компьютера. Дата формирования отчёта на имя XLSX не влияет. Если у явно выбранного снимка нет даты ни в имени, ни в manifest, выводится предупреждение и имя undated_export_001.xlsx. Каталог result\report-... по-прежнему создаётся отдельно для каждого запуска.
