@@ -216,7 +216,7 @@ class InlineNumberTests(unittest.TestCase):
                 b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False, output=root / 'out',
                                           preview_lines=6, rows_per_file=10000))
             folder = next((root / 'out').iterdir())
-            with ZipFile(folder / '2026-11-17_export_001.xlsx') as z:
+            with ZipFile(folder / '2026.11.17_CP_export_001.xlsx') as z:
                 sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
                 ns = {'m': b.NS}
                 cell = sheet.find('.//m:c[@r="A3"]', ns)
@@ -316,7 +316,7 @@ class LatestSnapshotTests(unittest.TestCase):
                 self.assertEqual(b.main(arguments + ['--allow-incomplete']), 0)
             result = next((base / 'result').iterdir())
             self.assertFalse(json.loads((result / 'report.json').read_text())['complete'])
-            with ZipFile(result / '2026-12-03_export_001.xlsx') as z:
+            with ZipFile(result / '2026.12.03_CP_export_001.xlsx') as z:
                 sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
                 ns = {'m': b.NS}
                 self.assertEqual(sheet.find('.//m:c[@r="B2"]/m:is/m:t', ns).text, fixture_rule(2)['uid'])
@@ -414,7 +414,7 @@ class ExportFilenameTests(unittest.TestCase):
                 self.assertEqual(b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False,
                     output=base / 'out', preview_lines=6, rows_per_file=1)), 0)
             folder = next((base / 'out').iterdir())
-            expected = ['2026-11-17_export_001.xlsx', '2026-11-17_export_002.xlsx']
+            expected = ['2026.11.17_CP_export_001.xlsx', '2026.11.17_CP_export_002.xlsx']
             self.assertEqual(sorted(p.name for p in folder.glob('*.xlsx')), expected)
             summary = json.loads((folder / 'report.json').read_text())
             self.assertEqual(summary['workbooks'], expected)
@@ -424,8 +424,8 @@ class ExportFilenameTests(unittest.TestCase):
                     self.assertIsNone(archive.testzip())
 
     def test_renamed_snapshot_uses_manifest_date_without_pc_timezone_conversion(self):
-        for started, expected in [('2026-12-03T00:30:00+03:00', '2026-12-03'),
-                                  ('2026-12-02T21:30:00Z', '2026-12-02')]:
+        for started, expected in [('2026-12-03T00:30:00+03:00', '2026.12.03'),
+                                  ('2026-12-02T21:30:00Z', '2026.12.02')]:
             with self.subTest(started=started), tempfile.TemporaryDirectory() as temp:
                 snap = snapshot(Path(temp) / 'renamed-snapshot')
                 manifest = json.loads((snap / 'manifest.json').read_text(encoding='utf-8'))
@@ -445,7 +445,7 @@ class ExportFilenameTests(unittest.TestCase):
                 self.assertEqual(b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False,
                     output=base / 'out', preview_lines=6, rows_per_file=10000)), 0)
             folder = next((base / 'out').iterdir())
-            self.assertTrue((folder / 'undated_export_001.xlsx').is_file())
+            self.assertTrue((folder / 'undated_CP_export_001.xlsx').is_file())
             self.assertIn('WARNING: snapshot date unavailable', output.getvalue())
 
 
@@ -469,7 +469,7 @@ class WorkbookTests(unittest.TestCase):
                                                       output=root / 'out', preview_lines=2, rows_per_file=2)), 0)
             folder = next((root / 'out').iterdir())
             self.assertEqual(len(list(folder.glob('*.xlsx'))), 2)
-            with ZipFile(folder / '2026-11-17_export_001.xlsx') as z:
+            with ZipFile(folder / '2026.11.17_CP_export_001.xlsx') as z:
                 for name in z.namelist():
                     ET.fromstring(z.read(name))
                 sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))

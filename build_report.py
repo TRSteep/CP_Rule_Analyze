@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact Check Point XLSX report v9.1.4. Python 3.9+, no pip or Excel required."""
+"""Compact Check Point XLSX report v9.1.5. Python 3.9+, no pip or Excel required."""
 import argparse
 import gzip
 import hashlib
@@ -591,13 +591,13 @@ def snapshot_filename_date(snapshot):
     """Keep the collection's calendar date, independent of export time/PC timezone."""
     for fmt in SNAPSHOT_NAME_FORMATS:
         try:
-            return datetime.strptime(snapshot.root.name, fmt).strftime('%Y-%m-%d')
+            return datetime.strptime(snapshot.root.name, fmt).strftime('%Y.%m.%d')
         except ValueError:
             pass
     started = snapshot.manifest.get('started')
     if isinstance(started, str):
         try:
-            return datetime.fromisoformat(started.replace('Z', '+00:00')).strftime('%Y-%m-%d')
+            return datetime.fromisoformat(started.replace('Z', '+00:00')).strftime('%Y.%m.%d')
         except ValueError:
             pass
     return None
@@ -609,7 +609,7 @@ def build(args):
     date = snapshot_filename_date(snapshot)
     if date is None:
         date = 'undated'
-        print('WARNING: snapshot date unavailable; XLSX filenames use undated_export_NNN.xlsx', flush=True)
+        print('WARNING: snapshot date unavailable; XLSX filenames use undated_CP_export_NNN.xlsx', flush=True)
     target = args.output / datetime.now().strftime('report-%Y%m%d-%H%M%S-%f')
     target.mkdir(parents=True)
     produced = []
@@ -669,7 +669,7 @@ def build(args):
                     ['Context', 'Inline Number uses parent-rule paths (12.3, 12.3.2). Shared layers may have multiple paths. Parent conditions apply.'],
                     ['Errors', '\n'.join(meta.get('errors', [])) or 'None']]
             info = [[key, part] for key, value in info for part in (list(chunks(str(value))) or [''])]
-            filename = '%s_export_%03d.xlsx' % (date, start // args.rows_per_file + 1)
+            filename = '%s_CP_export_%03d.xlsx' % (date, start // args.rows_per_file + 1)
             temp = target / (filename + '.tmp')
             write_xlsx(temp, [('Rules', HEADERS, records, WIDTHS, GROUPS, hyperlinks)] + detail_sheets +
                        [('Info', ['Parameter', 'Value'], info, [28, 95], [5, 5], {})])
