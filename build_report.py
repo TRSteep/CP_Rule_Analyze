@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact Check Point XLSX report v9.1.5. Python 3.9+, no pip or Excel required."""
+"""Compact Check Point XLSX report v9.1.6. Python 3.9+, no pip or Excel required."""
 import argparse
 import gzip
 import hashlib
@@ -19,9 +19,9 @@ SNAPSHOT_NAME_FORMATS = ('snapshot-%Y%m%d-%H%M%S-%f', 'snapshot-%Y%m%d-%H%M%S')
 
 HEADERS = ['Number', 'UID', 'Rulename', 'Hits', 'SRC objects', 'SRC Explain',
            'DST objects', 'DST Explain', 'App objects', 'App Explain', 'Time', 'Comments',
-           'Layer', 'Packages', 'Action', 'Enabled', 'Notes']
-WIDTHS = [9, 37, 28, 12, 27, 35, 27, 35, 27, 35, 23, 42, 26, 26, 18, 10, 40]
-GROUPS = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 5, 5, 5, 5]
+           'Layer', 'Packages', 'Action', 'Enabled', 'Created', 'Notes']
+WIDTHS = [9, 37, 28, 12, 27, 35, 27, 35, 27, 35, 23, 42, 26, 26, 18, 10, 23, 40]
+GROUPS = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 5, 5, 5, 0, 5]
 PALETTE = [('24476A', 'F0F4F8'), ('286858', 'EAF4EE'), ('3C608F', 'EBF2FA'),
            ('71528E', 'F3EDF8'), ('8B601F', 'FCF3DF'), ('545D68', 'F2F3F5')]
 NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
@@ -419,6 +419,30 @@ class RuleNumbers:
         return '\n'.join('.'.join(map(str, path)) for path in paths), unique(notes)
 
 
+def rule_creation_time(rule):
+    """Prefer API wall-clock ISO time; POSIX milliseconds have only UTC context."""
+    meta = rule.get('meta-info')
+    creation = meta.get('creation-time') if isinstance(meta, dict) else None
+    if isinstance(creation, dict):
+        iso = creation.get('iso-8601')
+        if isinstance(iso, str):
+            try:
+                parsed = datetime.fromisoformat(iso.replace('Z', '+00:00'))
+                if parsed.year >= 1900:
+                    return parsed.replace(tzinfo=None), []
+            except ValueError:
+                pass
+        posix = creation.get('posix')
+        if type(posix) in (int, float):
+            try:
+                parsed = datetime.fromtimestamp(posix / 1000, timezone.utc)
+                if parsed.year >= 1900:
+                    return parsed.replace(tzinfo=None), ['Created: ISO time unavailable; POSIX milliseconds shown in UTC']
+            except (ValueError, OverflowError, OSError):
+                pass
+    return 'N/A', ['Created: creation time missing or invalid in snapshot']
+
+
 class Report:
     def __init__(self, snapshot, preview):
         self.s = snapshot
@@ -508,8 +532,10 @@ class Report:
             notes.append('Section: ' + section)
         if not self.s.manifest.get('complete'):
             notes.insert(0, 'INCOMPLETE SNAPSHOT')
+        created, creation_notes = rule_creation_time(rule)
+        notes.extend(creation_notes)
         row.extend([layer.get('name', layer_id), '\n'.join(layer.get('packages', [])), action,
-                    'Yes' if rule.get('enabled', True) else 'No', '\n'.join(unique(notes))])
+                    'Yes' if rule.get('enabled', True) else 'No', created, '\n'.join(unique(notes))])
         for index, value in enumerate(row):
             if isinstance(value, str) and (len(value) > min(1200, WIDTHS[index] * self.preview) or value.count('\n') > self.preview + 2):
                 ident = links.get(index + 1)
@@ -663,6 +689,7 @@ def build(args):
                     ['Hits from', meta['hits']['from']], ['Hits to', meta['hits']['to']],
                     ['Hits target', meta['hits']['target']],
                     ['Time zone', 'Configured gateway wall-clock time; no conversion to workstation time zone'],
+                    ['Created', 'Rule meta-info.creation-time; API ISO wall-clock time, no workstation conversion. POSIX-only fallback is UTC and marked in Notes. N/A means missing/invalid snapshot data.'],
                     ['Explain', 'Click Explain to open full list. NOT and INCLUDE/EXCEPT preserve original expressions.'],
                     ['Time', 'Latest expiry for OR time groups. Без срока = unbounded. UNKNOWN = missing data.'],
                     ['Row height', 'Bounded to 110 pt. Formula bar shows the cell; full Explain is in Details.'],

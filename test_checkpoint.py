@@ -449,6 +449,59 @@ class ExportFilenameTests(unittest.TestCase):
             self.assertIn('WARNING: snapshot date unavailable', output.getvalue())
 
 
+class CreationTimeTests(unittest.TestCase):
+    def test_iso_time_preserves_api_wall_clock_and_not_last_modified(self):
+        rule = {'meta-info': {'creation-time': {'iso-8601': '2026-12-08T00:30+0300', 'posix': 0},
+                              'last-modify-time': {'iso-8601': '2026-12-09T12:00Z'}}}
+        self.assertEqual(b.rule_creation_time(rule), (datetime(2026, 12, 8, 0, 30), []))
+        rule['meta-info']['creation-time'] = {'iso-8601': '2026-12-07T21:30Z'}
+        self.assertEqual(b.rule_creation_time(rule), (datetime(2026, 12, 7, 21, 30), []))
+
+    def test_posix_milliseconds_fallback_is_explicitly_utc(self):
+        milliseconds = int(datetime(2026, 12, 7, 21, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        value, notes = b.rule_creation_time({'meta-info': {'creation-time': {'iso-8601': 'bad', 'posix': milliseconds}}})
+        self.assertEqual(value, datetime(2026, 12, 7, 21, 30))
+        self.assertIn('UTC', notes[0])
+
+    def test_missing_or_invalid_creation_is_not_snapshot_or_modified_date(self):
+        for creation in (None, {}, 'bad', {'iso-8601': 'bad'}, {'posix': True},
+                         {'posix': float('inf')}, {'posix': float('nan')}, {'posix': 10**100}):
+            with self.subTest(creation=creation):
+                value, notes = b.rule_creation_time({'meta-info': {'creation-time': creation,
+                    'last-modify-time': {'iso-8601': '2026-12-09T12:00Z'}}})
+                self.assertEqual(value, 'N/A')
+                self.assertTrue(notes)
+        self.assertEqual(b.rule_creation_time({})[0], 'N/A')
+        self.assertEqual(b.rule_creation_time({'meta-info': None})[0], 'N/A')
+
+    def test_created_column_is_a_filterable_excel_date_including_inline_rules(self):
+        parent, child = fixture_rule(1984), fixture_rule(22)
+        parent['inline-layer'] = uid(91)
+        child['meta-info'] = {'creation-time': {'iso-8601': '2026-12-08T00:30+0300'}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snap = layered_snapshot(root / 'snap', {uid(90): [parent], uid(91): [child]})
+            with contextlib.redirect_stdout(io.StringIO()):
+                b.build(argparse.Namespace(snapshot=snap, allow_incomplete=False, output=root / 'out',
+                                          preview_lines=6, rows_per_file=5000))
+            folder = next((root / 'out').iterdir())
+            with ZipFile(next(folder.glob('*.xlsx'))) as z:
+                sheet = ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+                ns = {'m': b.NS}
+                self.assertEqual(sheet.find('.//m:c[@r="Q1"]/m:is/m:t', ns).text, 'Created')
+                self.assertEqual(sheet.find('.//m:c[@r="Q2"]/m:is/m:t', ns).text, 'N/A')
+                cell = sheet.find('.//m:c[@r="Q3"]', ns)
+                self.assertEqual(cell.get('s'), '13')
+                self.assertIsNone(cell.get('t'))
+                expected = (datetime(2026, 12, 8, 0, 30) - datetime(1899, 12, 30)).total_seconds() / 86400
+                self.assertAlmostEqual(float(cell.find('m:v', ns).text), expected, places=8)
+                self.assertEqual(sheet.find('.//m:c[@r="A3"]/m:is/m:t', ns).text, '1984.22')
+                self.assertEqual(sheet.find('m:autoFilter', ns).get('ref'), 'A1:R3')
+                self.assertEqual(sheet.find('.//m:c[@r="R1"]/m:is/m:t', ns).text, 'Notes')
+                styles = z.read('xl/styles.xml').decode('utf-8')
+                self.assertIn('yyyy.mm.dd hh:mm', styles)
+
+
 class WorkbookTests(unittest.TestCase):
     def test_end_to_end_split_hyperlinks_styles_and_typed_values(self):
         with tempfile.TemporaryDirectory() as temp:
